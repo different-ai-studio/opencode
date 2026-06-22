@@ -1,0 +1,110 @@
+name: release-cli
+
+# Build OpenCode CLI binaries for TeamClaw fork releases.
+# Publishes standard asset names to an existing GitHub Release tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (must match an existing tag, e.g. 1.17.7)"
+        required: true
+        type: string
+      tag:
+        description: "Git tag to attach assets to (default: v{version})"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build-${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin-arm64
+            runs-on: macos-14
+            asset: opencode-darwin-arm64.zip
+            pack: zip
+          - name: darwin-x64
+            runs-on: macos-14
+            asset: opencode-darwin-x64.zip
+            pack: zip
+          - name: linux-x64
+            runs-on: ubuntu-24.04
+            asset: opencode-linux-x64.tar.gz
+            pack: tgz
+          - name: linux-arm64
+            runs-on: ubuntu-24.04-arm
+            asset: opencode-linux-arm64.tar.gz
+            pack: tgz
+          - name: windows-x64
+            runs-on: windows-2022
+            asset: opencode-windows-x64.zip
+            pack: zip
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Build CLI (native platform)
+        run: bun ./packages/opencode/script/build.ts --single
+        env:
+          OPENCODE_VERSION: ${{ inputs.version }}
+
+      - name: Package release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="packages/opencode/dist"
+          mapfile -t dirs < <(find "$dist" -mindepth 1 -maxdepth 1 -type d -name 'opencode-*')
+          if (( ${#dirs[@]} != 1 )); then
+            echo "Expected one dist dir, got: ${dirs[*]:-none}"
+            ls -la "$dist" || true
+            exit 1
+          fi
+          bin_dir="${dirs[0]}/bin"
+          out="${dist}/${{ matrix.asset }}"
+          case "${{ matrix.pack }}" in
+            zip)
+              (cd "$bin_dir" && zip -j "../../${{ matrix.asset }}" opencode opencode.exe 2>/dev/null || zip -j "../../${{ matrix.asset }}" opencode)
+              ;;
+            tgz)
+              tar -czf "$out" -C "$bin_dir" opencode
+              ;;
+          esac
+          ls -lh "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.asset }}
+          path: packages/opencode/dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if [[ -z "$tag" ]]; then
+            tag="v${{ inputs.version }}"
+          fi
+          shopt -s nullglob
+          files=(assets/*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No assets to upload"
+            exit 1
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber --repo "${{ github.repository }}"
