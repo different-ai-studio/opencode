@@ -2,6 +2,13 @@ name: release-cli
 
 # Build OpenCode CLI binaries for TeamClaw fork releases.
 # Publishes standard asset names to an existing GitHub Release tag.
+#
+# All targets are CROSS-COMPILED from a single Linux runner (the same approach
+# as upstream publish.yml). Bun cross-compiles darwin/windows/linux binaries
+# from Linux, and `bun install --os="*" --cpu="*"` (inside build.ts) pulls every
+# platform's native @opentui addon. This avoids the broken native-Windows build
+# path (`--single` on a windows runner fails to resolve @opentui/core-win32-x64
+# and @babel/helper-compilation-targets).
 
 on:
   workflow_dispatch:
@@ -20,97 +27,56 @@ permissions:
 
 jobs:
   build:
-    name: build-${{ matrix.name }}
-    runs-on: ${{ matrix.runs-on }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: darwin-arm64
-            runs-on: macos-14
-            asset: opencode-darwin-arm64.zip
-            pack: zip
-          - name: darwin-x64
-            runs-on: macos-14
-            asset: opencode-darwin-x64.zip
-            pack: zip
-          - name: linux-x64
-            runs-on: ubuntu-24.04
-            asset: opencode-linux-x64.tar.gz
-            pack: tgz
-          - name: linux-arm64
-            runs-on: ubuntu-24.04-arm
-            asset: opencode-linux-arm64.tar.gz
-            pack: tgz
-          - name: windows-x64
-            runs-on: windows-2022
-            asset: opencode-windows-x64.zip
-            pack: zip
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
 
       - uses: ./.github/actions/setup-bun
 
-      - name: Build CLI (native platform)
-        run: bun ./packages/opencode/script/build.ts --single
+      - name: Build all targets (cross-compile)
+        run: bun ./packages/opencode/script/build.ts
         env:
           OPENCODE_VERSION: ${{ inputs.version }}
 
-      - name: Package release asset
+      - name: Package release assets
         shell: bash
         run: |
           set -euo pipefail
           dist="packages/opencode/dist"
-          # Portable: macOS runners resolve `shell: bash` to bash 3.2, which has
-          # no `mapfile` builtin (bash 4+). Read the dirs with a while loop.
-          dirs=()
-          while IFS= read -r d; do dirs+=("$d"); done < <(find "$dist" -mindepth 1 -maxdepth 1 -type d -name 'opencode-*')
-          if (( ${#dirs[@]} != 1 )); then
-            echo "Expected one dist dir, got: ${dirs[*]:-none}"
-            ls -la "$dist" || true
-            exit 1
-          fi
-          bin_dir="${dirs[0]}/bin"
-          out="${dist}/${{ matrix.asset }}"
-          case "${{ matrix.pack }}" in
-            zip)
-              (cd "$bin_dir" && zip -j "../../${{ matrix.asset }}" opencode opencode.exe 2>/dev/null || zip -j "../../${{ matrix.asset }}" opencode)
-              ;;
-            tgz)
-              tar -czf "$out" -C "$bin_dir" opencode
-              ;;
-          esac
+          out="$dist/assets"
+          mkdir -p "$out"
+          pack() {
+            local name="$1" asset="$2" kind="$3"
+            local bin="$dist/$name/bin"
+            if [ ! -d "$bin" ]; then
+              echo "::warning::$bin missing — skipping $asset"
+              return 0
+            fi
+            case "$kind" in
+              zip) (cd "$bin" && zip -j -r "$OLDPWD/$out/$asset" .) ;;
+              tgz) tar -czf "$out/$asset" -C "$bin" . ;;
+            esac
+            echo "✓ packaged $asset"
+          }
+          pack opencode-darwin-arm64 opencode-darwin-arm64.zip   zip
+          pack opencode-darwin-x64   opencode-darwin-x64.zip     zip
+          pack opencode-linux-x64    opencode-linux-x64.tar.gz   tgz
+          pack opencode-linux-arm64  opencode-linux-arm64.tar.gz tgz
+          pack opencode-windows-x64  opencode-windows-x64.zip    zip
+          echo "--- packaged ---"
           ls -lh "$out"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ${{ matrix.asset }}
-          path: packages/opencode/dist/${{ matrix.asset }}
-
-  publish:
-    needs: build
-    # Publish whatever platforms succeeded even if some matrix legs fail (e.g.
-    # windows-x64 while its build deps are being fixed), instead of blocking the
-    # whole release. Only successful build jobs upload artifacts, so the upload
-    # step below naturally attaches just the assets that got built.
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: assets
-          merge-multiple: true
 
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="${{ inputs.tag }}"
-          if [[ -z "$tag" ]]; then
+          if [ -z "$tag" ]; then
             tag="v${{ inputs.version }}"
           fi
           shopt -s nullglob
-          files=(assets/*)
+          files=(packages/opencode/dist/assets/*)
           if (( ${#files[@]} == 0 )); then
             echo "No assets to upload"
             exit 1
