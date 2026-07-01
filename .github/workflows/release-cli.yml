@@ -61,7 +61,10 @@ jobs:
         run: |
           set -euo pipefail
           dist="packages/opencode/dist"
-          mapfile -t dirs < <(find "$dist" -mindepth 1 -maxdepth 1 -type d -name 'opencode-*')
+          # Portable: macOS runners resolve `shell: bash` to bash 3.2, which has
+          # no `mapfile` builtin (bash 4+). Read the dirs with a while loop.
+          dirs=()
+          while IFS= read -r d; do dirs+=("$d"); done < <(find "$dist" -mindepth 1 -maxdepth 1 -type d -name 'opencode-*')
           if (( ${#dirs[@]} != 1 )); then
             echo "Expected one dist dir, got: ${dirs[*]:-none}"
             ls -la "$dist" || true
@@ -86,6 +89,11 @@ jobs:
 
   publish:
     needs: build
+    # Publish whatever platforms succeeded even if some matrix legs fail (e.g.
+    # windows-x64 while its build deps are being fixed), instead of blocking the
+    # whole release. Only successful build jobs upload artifacts, so the upload
+    # step below naturally attaches just the assets that got built.
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
